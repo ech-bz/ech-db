@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use ech_db_protocol::id::Txid;
@@ -75,5 +77,20 @@ impl<A: Bind, B: Bind> Bind for (A, B) {
     fn cleanup(&self) -> Result<(), GuestError> {
         self.0.cleanup()?;
         self.1.cleanup()
+    }
+}
+
+impl<K, V: Bind> Bind for BTreeMap<K, V> {
+    fn bind<N: Serialize + ?Sized>(&mut self, name: &N) {
+        for value in self.values_mut() {
+            value.bind(name);
+        }
+    }
+
+    fn cleanup(&self) -> Result<(), GuestError> {
+        for value in self.values() {
+            value.cleanup()?;
+        }
+        Ok(())
     }
 }
