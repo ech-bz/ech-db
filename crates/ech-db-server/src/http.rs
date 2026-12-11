@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -18,6 +19,7 @@ use crate::server::Server;
 use crate::timing::{self, Timer};
 
 const CONTENT_TYPE: &str = "application/octet-stream";
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 impl Server {
     pub const BODY_LIMIT: usize = 12 * 1024 * 1024;
@@ -48,9 +50,10 @@ impl Server {
             Ok(requests) => requests,
             Err(_) => return ApiError::reject(Reject::BadRequest).into_response(),
         };
-        match server.append(root, requests).await {
-            Ok(outcomes) => Self::encoded(&outcomes),
-            Err(error) => ApiError::from(error).into_response(),
+        match tokio::time::timeout(REQUEST_DEADLINE, server.append(root, requests)).await {
+            Ok(Ok(outcomes)) => Self::encoded(&outcomes),
+            Ok(Err(error)) => ApiError::from(error).into_response(),
+            Err(_) => Self::deadline("append"),
         }
     }
 
@@ -75,10 +78,10 @@ impl Server {
         };
         tracing::Span::current().record("requests", requests.len());
         drop(decode);
-        let outcome = server.query(root, requests).await;
+        let outcome = tokio::time::timeout(REQUEST_DEADLINE, server.query(root, requests)).await;
         let _encode = Timer::new("db_encode");
         match outcome {
-            Ok(outcomes) => {
+            Ok(Ok(outcomes)) => {
                 let bytes = outcomes
                     .iter()
                     .map(|outcome| outcome.result.len())
@@ -87,7 +90,8 @@ impl Server {
                     result_bytes = bytes)
                 .in_scope(|| Self::encoded(&outcomes))
             }
-            Err(error) => ApiError::from(error).into_response(),
+            Ok(Err(error)) => ApiError::from(error).into_response(),
+            Err(_) => Self::deadline("query"),
         }
     }
 
@@ -125,8 +129,9 @@ impl Server {
                 Err(_) => return ApiError::reject(Reject::BadRequest).into_response(),
             },
         };
-        match server
-            .history(
+        let outcome = tokio::time::timeout(
+            REQUEST_DEADLINE,
+            server.history(
                 root,
                 History {
                     dir,
@@ -134,10 +139,11 @@ impl Server {
                     limit,
                     esid,
                 },
-            )
-            .await
-        {
-            Ok((records, length)) => {
+            ),
+        )
+        .await;
+        match outcome {
+            Ok(Ok((records, length))) => {
                 let mut response = Self::encoded(&records);
                 if let Some(length) = length {
                     response.headers_mut().insert(
@@ -147,8 +153,15 @@ impl Server {
                 }
                 response
             }
-            Err(error) => ApiError::from(error).into_response(),
+            Ok(Err(error)) => ApiError::from(error).into_response(),
+            Err(_) => Self::deadline("history"),
         }
+    }
+
+    fn deadline(operation: &'static str) -> Response {
+        tracing::warn!(operation, deadline_ms = REQUEST_DEADLINE.as_millis() as u64,
+            "request deadline exceeded");
+        ApiError::reject(Reject::Unavailable).into_response()
     }
 
     fn encoded<T: serde::Serialize>(value: &T) -> Response {
